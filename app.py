@@ -1,5 +1,10 @@
+import logging
+
 import streamlit as st
 
+from ai_assistant import AIDJAssistant
+from guardrails import validate_song_input, validate_vibe_input
+from logger_setup import setup_logging
 from playlist_logic import (
     DEFAULT_PROFILE,
     Song,
@@ -14,6 +19,10 @@ from playlist_logic import (
 )
 
 
+setup_logging()
+logger = logging.getLogger(__name__)
+
+
 def init_state():
     """Initialize Streamlit session state."""
     if "songs" not in st.session_state:
@@ -24,6 +33,12 @@ def init_state():
         st.session_state.history = []
     if "recent_songs" not in st.session_state:
         st.session_state.recent_songs = []
+    if "ai_dj" not in st.session_state:
+        # Lazily initialize the AI assistant so a missing key doesn't crash on load.
+        try:
+            st.session_state.ai_dj = AIDJAssistant()
+        except EnvironmentError:
+            st.session_state.ai_dj = None
 
 
 def default_songs():
@@ -247,19 +262,23 @@ def add_song_sidebar():
     tags_text = st.sidebar.text_input("Tags (comma separated)")
 
     if st.sidebar.button("Add to playlist"):
-        if not title or not artist:
-            st.sidebar.warning("Title and artist are required.")
-        else:
-            raw_tags = [t.strip() for t in tags_text.split(",")]
-            tags = [t for t in raw_tags if t]
+        raw_tags = [t.strip() for t in tags_text.split(",")]
+        tags = [t for t in raw_tags if t]
 
-            song: Song = {
-                "title": title,
-                "artist": artist,
-                "genre": genre,
-                "energy": energy,
-                "tags": tags,
-            }
+        song: Song = {
+            "title": title,
+            "artist": artist,
+            "genre": genre,
+            "energy": energy,
+            "tags": tags,
+        }
+
+        # Run guardrails before touching the library.
+        ok, error_msg = validate_song_input(song)
+        if not ok:
+            logger.warning("Song input blocked: %s | input=%s", error_msg, song)
+            st.sidebar.warning(error_msg)
+        else:
             normalized = normalize_song(song)
             st.session_state.songs.append(normalized)
             st.session_state.recent_songs.append(normalized)
@@ -456,13 +475,160 @@ def clear_controls():
         st.session_state.history = []
 
 
+def ai_dj_section(playlists, songs):
+    """
+    AI DJ — agentic playlist generation powered by Gemini.
+
+    Five visible steps run in sequence:
+      Plan → Retrieve (RAG) → Act → Evaluate → Refine (if needed)
+
+    A second tab lets users ask for song suggestions to fill library gaps.
+    """
+    st.header("AI DJ")
+    st.caption(
+        "Describe a vibe and the AI DJ will **plan**, **retrieve** the most "
+        "relevant songs using embeddings, **generate** a playlist, then "
+        "**evaluate and refine** its own work."
+    )
+
+    dj: AIDJAssistant | None = st.session_state.get("ai_dj")
+    if dj is None:
+        st.warning(
+            "GEMINI_API_KEY not found. "
+            "Add it to a `.env` file in the project root and restart the app."
+        )
+        return
+
+    generate_tab, suggest_tab = st.tabs(["Generate playlist", "Suggest new songs"])
+
+    # ── Generate playlist tab ──────────────────────────────────────────
+    with generate_tab:
+        vibe = st.text_area(
+            "What's the vibe?",
+            placeholder="e.g. Calm background music for a 2-hour late-night study session...",
+            max_chars=500,
+        )
+
+        if st.button("Generate with AI DJ", key="gen_btn"):
+            ok, error_msg = validate_vibe_input(vibe)
+            if not ok:
+                logger.warning("Vibe input blocked: %s | input=%.80s", error_msg, vibe)
+                st.warning(error_msg)
+            else:
+                logger.info("Starting agentic generation | vibe=%.80s", vibe)
+                result = {}
+
+                # st.status shows a live collapsible progress panel.
+                with st.status("AI DJ is working...", expanded=True) as status:
+                    for step_label, step_fn_call in [
+                        ("Plan", None),
+                        ("Retrieve", None),
+                        ("Act", None),
+                        ("Evaluate", None),
+                    ]:
+                        st.write(f"Running step: {step_label}…")
+
+                    # Run the full agentic pipeline (steps execute inside).
+                    result = dj.generate_playlist_agentic(vibe, songs)
+
+                    if "error" in result:
+                        status.update(label="Failed", state="error")
+                    else:
+                        # Show each completed step inside the status panel.
+                        for step in result.get("steps", []):
+                            st.write(f"✅ **{step['label']}**: {step['detail']}")
+                        status.update(
+                            label=f"Done — \"{result.get('playlist_name', 'Playlist')}\"",
+                            state="complete",
+                        )
+
+                if "error" in result:
+                    st.error(result["error"])
+                    return
+
+                # ── Playlist output ──
+                st.subheader(result.get("playlist_name", "Your Playlist"))
+                st.write(result.get("summary", ""))
+
+                for item in result.get("songs", []):
+                    st.markdown(
+                        f"- **{item.get('title', '?')}** by {item.get('artist', '?')}  \n"
+                        f"  _{item.get('reason', '')}_"
+                    )
+
+                # ── Evaluation badge ──
+                evaluation = result.get("evaluation", {})
+                score = evaluation.get("score", "?")
+                verdict = evaluation.get("verdict", "")
+                color = "green" if isinstance(score, int) and score >= 7 else "orange"
+                st.markdown(
+                    f"**AI confidence:** :{color}[{score}/10] — {verdict}"
+                )
+
+                # ── RAG transparency panel ──
+                retrieval = result.get("retrieval", [])
+                if retrieval:
+                    with st.expander("How songs were retrieved (RAG scores)"):
+                        st.caption(
+                            "Scores are cosine similarity between your vibe "
+                            "description and each song's embedding. Higher = more relevant."
+                        )
+                        for entry in retrieval:
+                            bar_len = int(entry["score"] * 30)
+                            bar = "█" * bar_len
+                            st.write(
+                                f"**{entry['title']}** {bar} `{entry['score']:.3f}`"
+                            )
+
+    # ── Suggest new songs tab ──────────────────────────────────────────
+    with suggest_tab:
+        suggest_vibe = st.text_area(
+            "What kind of music are you missing?",
+            placeholder="e.g. More late-night electronic that's not too intense...",
+            max_chars=500,
+            key="suggest_vibe",
+        )
+
+        if st.button("Suggest songs", key="suggest_btn"):
+            ok, error_msg = validate_vibe_input(suggest_vibe)
+            if not ok:
+                logger.warning("Suggest vibe blocked: %s", error_msg)
+                st.warning(error_msg)
+            else:
+                with st.spinner("Gemini is thinking..."):
+                    suggestions = dj.suggest_songs(suggest_vibe, songs)
+
+                if suggestions.startswith("Error:"):
+                    st.error(suggestions)
+                else:
+                    st.markdown(suggestions)
+
+
+def explain_song_inline(song: dict, dj: "AIDJAssistant | None") -> None:
+    """
+    Render an expander beneath a song that calls Gemini to explain its mood.
+    Only shown when the AI DJ is available.
+    """
+    if dj is None:
+        return
+    mood = song.get("mood", "Unknown")
+    label = f"Why is '{song.get('title', '?')}' in {mood}?"
+    with st.expander(label):
+        with st.spinner("Asking Gemini..."):
+            explanation = dj.explain_song(song, mood)
+        if explanation.startswith("Error:"):
+            st.error(explanation)
+        else:
+            st.write(explanation)
+
+
 def main():
-    st.set_page_config(page_title="Playlist Chaos", layout="wide")
-    st.title("Playlist Chaos")
+    st.set_page_config(page_title="Playlist Chaos AI", layout="wide")
+    st.title("Playlist Chaos AI")
 
     st.write(
-        "An AI assistant tried to build a smart playlist engine. "
-        "The code runs, but the behavior is a bit unpredictable."
+        "A smart playlist engine extended with a Gemini-powered AI DJ. "
+        "Describe a vibe, get a curated playlist with explanations."
     )
 
     init_state()
@@ -481,6 +647,8 @@ def main():
     if st.session_state.recent_songs:
         st.divider()
         recently_added_section()
+    st.divider()
+    ai_dj_section(merged_playlists, songs)
     st.divider()
     lucky_section(merged_playlists)
     st.divider()
